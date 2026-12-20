@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::{env, fs, path::{Path, PathBuf}, process};
+use std::{env, fs, path::PathBuf, process};
 
 #[derive(Parser)]
 #[command(name="recall", version, about="Local-first structured memory for agents")]
