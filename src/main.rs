@@ -50,7 +50,7 @@ enum Command {
     Related { id: i64 },
     /// Export all memories and links as JSON or readable Markdown
     Export { #[arg(long, default_value="json")] format: String, #[arg(long)] output: Option<PathBuf> },
-    /// Filter/query records using a small SQL-like expression: kind=note, key=abc, tag=rust, title~phrase, or body~phrase
+    /// Filter/query records using a small SQL-like expression: kind=note, key=abc, tag=rust, title~phrase, body~phrase, or an event_at range like event_at>=2026-01-01
     Query {
         expression: String,
         #[arg(long, default_value_t=100)] limit: usize,
@@ -172,15 +172,35 @@ fn sort_sql(s:&str)->Result<String>{
  let dir=match dir.as_str(){"asc"|"desc"=>dir,_=>bail!("sort direction must be asc or desc")};
  Ok(format!("{field} {dir}"))
 }
+/// Split a filter expression into (field, operator, value) at the leftmost operator token, so
+/// phrases may contain later operator characters. Operators match longest-first at one position:
+/// >=, <=, >, <, ~, =.
+fn split_filter(e:&str)->Result<(&str,&str,&str)>{
+ let mut best:Option<(usize,&'static str)>=None;
+ for op in [">=","<=",">","<","~","="]{
+  if let Some(pos)=e.find(op){
+   let take=match best{Some((bp,bop))=>pos<bp||(pos==bp&&op.len()>bop.len()),None=>true};
+   if take{best=Some((pos,op));}
+  }
+ }
+ let (pos,op)=best.context("expected field=value, field~phrase, or event_at with >=, <=, >, or <")?;
+ let field=e[..pos].trim();
+ if field.is_empty(){bail!("expected field=value, field~phrase, or event_at with >=, <=, >, or <");}
+ Ok((field,op,e[pos+op.len()..].trim()))
+}
 fn filter(db:&Connection,e:&str,limit:usize,offset:usize,sort:Option<&str>,count_only:bool)->Result<Filtered>{
- let (field,op,value)=if let Some((k,v))=e.split_once('~'){(k.trim(),"like",v.trim())}else if let Some((k,v))=e.split_once('='){(k.trim(),"eq",v.trim())}else{bail!("expected field=value or title~phrase")};
+ let (field,op,value)=split_filter(e)?;
  let pred=match(field,op){
-  ("kind","eq")=>"kind=?1",
-  ("key","eq")=>"key=?1",
-  ("tag","eq")=>"EXISTS(SELECT 1 FROM json_each(memories.tags) WHERE value=?1)",
-  ("title","like")=>"title LIKE '%'||?1||'%'",
-  ("body","like")=>"body LIKE '%'||?1||'%'",
-  _=>bail!("supported filters: kind=value, key=value, tag=value, title~phrase, body~phrase")};
+  ("kind","=")=>"kind=?1",
+  ("key","=")=>"key=?1",
+  ("tag","=")=>"EXISTS(SELECT 1 FROM json_each(memories.tags) WHERE value=?1)",
+  ("title","~")=>"title LIKE '%'||?1||'%'",
+  ("body","~")=>"body LIKE '%'||?1||'%'",
+  ("event_at",">=")=>"event_at>=?1",
+  ("event_at","<=")=>"event_at<=?1",
+  ("event_at",">")=>"event_at>?1",
+  ("event_at","<")=>"event_at<?1",
+  _=>bail!("supported filters: kind=value, key=value, tag=value, title~phrase, body~phrase, and event_at with >=, <=, >, or < (ISO 8601 dates compare lexicographically)")};
  if count_only{
   let n:i64=db.query_row(&format!("SELECT COUNT(*) FROM memories WHERE {pred}"),params![value],|r|r.get(0))?;
   return Ok(Filtered::Count(n as usize));
@@ -311,6 +331,41 @@ fn mem(db:&Connection,id:i64)->Memory{memory(db,id).unwrap().unwrap()}
  assert!(sort_sql("id; DROP TABLE memories").is_err());
  assert!(sort_sql("id:sideways").is_err());
  assert_eq!(sort_sql("event_at:desc").unwrap(),"event_at desc");
+}
+#[test]fn event_at_range_filter(){
+ let mut db=Connection::open_in_memory().unwrap();init(&db).unwrap();
+ add_memory(&mut db,"note","jan","b",&[],Some("2026-01-15T00:00:00Z"),None).unwrap();
+ add_memory(&mut db,"note","mar","b",&[],Some("2026-03-15T00:00:00Z"),None).unwrap();
+ add_memory(&mut db,"note","dec","b",&[],Some("2026-12-15T00:00:00Z"),None).unwrap();
+ add_memory(&mut db,"note","undated","b",&[],None,None).unwrap(); // no event_at
+ let titles=|r:Filtered|->Vec<String>{match r{Filtered::Rows(v)=>v.into_iter().map(|m|m.title).collect(),_=>panic!()}};
+ assert_eq!(titles(filter(&db,"event_at>=2026-03-15",10,0,None,false).unwrap()),["mar","dec"]); // a date-only lower bound includes that day
+ assert_eq!(titles(filter(&db,"event_at<=2026-03-15T00:00:00Z",10,0,None,false).unwrap()),["jan","mar"]); // full-timestamp upper bound is inclusive
+ // a date-only upper bound sorts before that day's timestamps, so it excludes the boundary day;
+ // to include a whole day use `<` with the next day (or a full timestamp)
+ assert_eq!(titles(filter(&db,"event_at<=2026-03-15",10,0,None,false).unwrap()),["jan"]);
+ // full-timestamp strict bounds exclude the boundary record exactly
+ assert_eq!(titles(filter(&db,"event_at<2026-03-15T00:00:00Z",10,0,None,false).unwrap()),["jan"]);
+ assert_eq!(titles(filter(&db,"event_at>2026-03-15T00:00:00Z",10,0,None,false).unwrap()),["dec"]);
+ // records with no event_at never match a range
+ let dated=titles(filter(&db,"event_at>=0000-00-00",10,0,None,false).unwrap());
+ assert_eq!(dated.len(),3);assert!(!dated.contains(&"undated".to_string()));
+ // ranges compose with --count-only and --sort
+ match filter(&db,"event_at>=2026-01-01",10,0,None,true).unwrap(){Filtered::Count(n)=>assert_eq!(n,3),_=>panic!()}
+ assert_eq!(titles(filter(&db,"event_at>=2026-01-01",10,0,Some("event_at:desc"),false).unwrap()),["dec","mar","jan"]);
+}
+#[test]fn split_filter_uses_leftmost_operator(){
+ assert_eq!(split_filter("kind=note").unwrap(),("kind","=","note"));
+ assert_eq!(split_filter("title~a=b").unwrap(),("title","~","a=b"));   // phrase keeps a later =
+ assert_eq!(split_filter("title~x>=y").unwrap(),("title","~","x>=y")); // phrase keeps a later >=
+ assert_eq!(split_filter("event_at>=2026-01-01").unwrap(),("event_at",">=","2026-01-01"));
+ assert_eq!(split_filter("event_at<=2026-12-31").unwrap(),("event_at","<=","2026-12-31"));
+ assert_eq!(split_filter("event_at>2026-01-01").unwrap(),("event_at",">","2026-01-01"));
+ assert_eq!(split_filter("event_at<2026-01-01").unwrap(),("event_at","<","2026-01-01"));
+ assert!(split_filter("nooperator").is_err());
+ assert!(split_filter("=orphan").is_err()); // empty field name
+ // comparison operators are only valid on event_at
+ assert!(filter(&Connection::open_in_memory().unwrap(),"title>=x",1,0,None,false).is_err());
 }
 #[test]fn init_creates_links_table_with_cascade(){
  let db=Connection::open_in_memory().unwrap();init(&db).unwrap();
